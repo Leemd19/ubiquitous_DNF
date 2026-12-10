@@ -217,11 +217,10 @@ typedef struct {
     uint16_t msg_type;        /* MSG_IAQ_SUBMIT, MSG_IAQ_FETCH, MSG_SUBSCRIBE_EVENT, MSG_SET_MODE */
     uint16_t flags;           /* Bit0: CO2_ALERT, Bit1: PM25_ALERT, Bit2: COMFORT_FAN, Bit3: BASELINE */
     uint32_t crc32;           /* CRC-32 computed by producer over offset 0..offsetof(crc32)-1 */
-    uint32_t reserved;        /* Explicit 4-byte tail padding for 8-byte struct alignment */
 } iaq_packet_t;
 
 _Static_assert(sizeof(iaq_packet_t) == 48, "iaq_packet_t size/padding mismatch");
-_Static_assert(offsetof(iaq_packet_t, crc32) == 40, "crc32 offset mismatch");
+_Static_assert(offsetof(iaq_packet_t, crc32) == 44, "crc32 offset mismatch");
 ```
 
 * **IF-01 `[MUST]` (Single Protocol Header):** `include/iaq_protocol.h` shall define `iaq_packet_t`, `_Static_assert` checks, message types, pulse codes, status codes (`STATUS_OK`, `STATUS_ERR_AUTH`, `STATUS_ERR_CRC`, `STATUS_ERR_REPLAY`), and threshold constants.

@@ -1,0 +1,32 @@
+# Build artifacts & compiled binaries
+*.o
+*.dep
+*.d
+*.a
+/build/
+/bin/
+/nto/
+/sensor_node
+/ipc_security_broker
+/telemetry_client
+/pi_probe
+
+# Temporary local QNX VS Code template files
+Ubiquitous_Computing_Assignment.c
+Ubiquitous_Computing_Assignment.code-workspace
+Ubiquitous_Computing_Assignment.use
+common.mk
+.vscode/
+
+# Secrets & Python cache
+.env
+*.pyc
+__pycache__/
+.venv/
+venv/
+
+# Editor / OS clutter
+.DS_Store
+Thumbs.db
+*.swp
+*~
