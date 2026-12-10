@@ -1,0 +1,7 @@
+  actuator_ctrl_thr idle heartbeats: 11 (expected > 0, no false timeout)
+
+=== [WATCHDOG] Liveness & Fail-Safe Summary ===
+  Fail-Safe Active : YES | HVAC Mode: FAILSAFE_ON
+  Timeout Events   : 1
+  [WATCHDOG_TIMEOUT] thread=co2_sensor_thr missed=2 detection_latency=490.89 ms
+ 
