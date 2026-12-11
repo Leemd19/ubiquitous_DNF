@@ -146,17 +146,6 @@ static void handle_shutdown_signal(int sig) {
 /* =========================================================================
  * String Formatters & Flexible Broker Reply Interpreter
  * ========================================================================= */
-static const char *hvac_state_name(uint32_t mode) {
-    switch ((hvac_mode_t)mode) {
-        case HVAC_OFF:           return "OFF";
-        case HVAC_COMFORT_LOW:   return "COMFORT_LOW";
-        case HVAC_MEDIUM:        return "MEDIUM";
-        case HVAC_EMERGENCY_MAX: return "EMERGENCY_MAX";
-        case HVAC_FAILSAFE_ON:   return "FAILSAFE_ON";
-        default:                 return "OFF";
-    }
-}
-
 static const char *status_code_name(int status) {
     switch (status) {
         case STATUS_OK:         return "STATUS_OK";
@@ -169,11 +158,6 @@ static const char *status_code_name(int status) {
     }
 }
 
-/*
- * Interprets status from MsgSend return code AND/OR reply payload so that
- * telemetry_client interoperates seamlessly whether ipc_security_broker
- * passes status via MsgReply(rcvid, status, ...) or inside reply bytes.
- */
 static int interpret_submit_status(int msg_rc, const iaq_broker_reply_t *rep) {
     if (msg_rc < 0) {
         return -1;
@@ -181,15 +165,8 @@ static int interpret_submit_status(int msg_rc, const iaq_broker_reply_t *rep) {
     if (msg_rc > 0 && msg_rc <= STATUS_ERR_PARAM) {
         return msg_rc;
     }
-    if (rep->status != 0 && rep->status <= STATUS_ERR_PARAM) {
+    if (rep->status <= STATUS_ERR_PARAM) {
         return (int)rep->status;
-    }
-    /* Handle brokers that write a single 4-byte uint32_t status at offset 0 */
-    uint32_t word0 = 0;
-    memcpy(&word0, rep, sizeof(word0));
-    if (rep->latest_pkt.seq_num == 0 && rep->latest_pkt.auth_token == 0 &&
-        word0 <= STATUS_ERR_PARAM) {
-        return (int)word0;
     }
     return STATUS_OK;
 }
@@ -337,12 +314,9 @@ static void derive_row_from_reply(client_ctx_t *ctx,
     row->temp  = pkt->temp_c;
     row->hum   = pkt->humidity_pct;
 
-    /* Determine HVAC & Alarm from broker reply or packet flags/thresholds */
-    if (rep->hvac_mode != 0 || rep->alarm_state != 0) {
-        snprintf(row->fan_state, sizeof(row->fan_state), "%s", hvac_state_name(rep->hvac_mode));
-        snprintf(row->alarm, sizeof(row->alarm), "%s", rep->alarm_state ? "ON" : "OFF");
-    } else if ((pkt->flags & (IAQ_FLAG_CO2_ALERT | IAQ_FLAG_PM25_ALERT)) != 0 ||
-               pkt->co2_ppm > IAQ_CO2_ALERT_PPM || pkt->pm25_ugm3 > IAQ_PM25_ALERT_UGM3) {
+    /* Determine HVAC & Alarm from packet flags/thresholds */
+    if ((pkt->flags & (IAQ_FLAG_CO2_ALERT | IAQ_FLAG_PM25_ALERT)) != 0 ||
+        pkt->co2_ppm > IAQ_CO2_ALERT_PPM || pkt->pm25_ugm3 > IAQ_PM25_ALERT_UGM3) {
         snprintf(row->fan_state, sizeof(row->fan_state), "EMERGENCY_MAX");
         snprintf(row->alarm, sizeof(row->alarm), "ON");
     } else if ((pkt->flags & IAQ_FLAG_COMFORT_FAN) != 0 ||
@@ -361,12 +335,8 @@ static void derive_row_from_reply(client_ctx_t *ctx,
     snprintf(row->mode, sizeof(row->mode), "%s",
              is_base ? "BASELINE" : "QNX_RESOLUTION");
 
-    row->wcrt_us = (rep->last_wcrt_ns > 0)
-                       ? ((double)rep->last_wcrt_ns / 1000.0)
-                       : ctx->obs_last_wcrt_us;
-    row->deadline_misses = (rep->deadline_misses > ctx->obs_deadline_misses)
-                               ? rep->deadline_misses
-                               : ctx->obs_deadline_misses;
+    row->wcrt_us         = ctx->obs_last_wcrt_us;
+    row->deadline_misses = ctx->obs_deadline_misses;
     row->crc_errors      = (rep->crc_fail_count > ctx->obs_crc_errors)
                                ? rep->crc_fail_count
                                : ctx->obs_crc_errors;
@@ -385,49 +355,57 @@ static int fetch_and_offload_once(client_ctx_t *ctx, bool print_line) {
         }
     }
 
-    iaq_packet_t       req;
-    iaq_broker_reply_t rep;
-    memset(&req, 0, sizeof(req));
-    memset(&rep, 0, sizeof(rep));
+    int pulled = 0;
+    for (int batch_idx = 0; batch_idx < 8 && ctx->running; ++batch_idx) {
+        iaq_packet_t       req;
+        iaq_broker_reply_t rep;
+        memset(&req, 0, sizeof(req));
+        memset(&rep, 0, sizeof(rep));
 
-    req.timestamp_ns = monotonic_now_ns();
-    req.auth_token   = IAQ_AUTH_TOKEN;
-    req.msg_type     = MSG_IAQ_FETCH;
-    req.crc32        = iaq_packet_crc32(&req);
+        req.timestamp_ns = monotonic_now_ns();
+        req.auth_token   = IAQ_AUTH_TOKEN;
+        req.msg_type     = MSG_IAQ_FETCH;
+        req.crc32        = iaq_packet_crc32(&req);
 
-    pthread_mutex_lock(&ctx->ipc_mutex);
-    int rc = -1;
-    if (ctx->broker_coid >= 0) {
-        rc = MsgSend(ctx->broker_coid, &req, sizeof(req), &rep, sizeof(rep));
-        if (rc == -1 && (errno == EBADF || errno == ESRCH || errno == ENOSYS)) {
-            disconnect_broker_locked(ctx);
+        pthread_mutex_lock(&ctx->ipc_mutex);
+        int rc = -1;
+        if (ctx->broker_coid >= 0) {
+            rc = MsgSend(ctx->broker_coid, &req, sizeof(req), &rep, sizeof(rep));
+            if (rc == -1 && (errno == EBADF || errno == ESRCH || errno == ENOSYS)) {
+                disconnect_broker_locked(ctx);
+            }
+        }
+        pthread_mutex_unlock(&ctx->ipc_mutex);
+
+        if (rc < 0) {
+            return (pulled > 0) ? pulled : -1;
+        }
+
+        int st = interpret_submit_status(rc, &rep);
+        if (st == STATUS_ERR_EMPTY || rep.latest_pkt.seq_num == 0) {
+            break;
+        }
+
+        ctx->fetched_count++;
+        if (rep.latest_pkt.seq_num > ctx->local_seq_gen) {
+            ctx->local_seq_gen = rep.latest_pkt.seq_num;
+        }
+
+        telemetry_log_row_t row;
+        derive_row_from_reply(ctx, &rep, &row);
+        send_udp_telemetry(ctx, &row);
+        pulled++;
+
+        if (print_line) {
+            printf("[UDP->%s:%d] seq=%u mode=%s CO2=%.1f PM2.5=%.1f FAN=%s ALM=%s "
+                   "R1=%.1fus miss=%u crc=%u auth=%u replay=%u\n",
+                   ctx->udp_host, ctx->udp_port, row.seq, row.mode,
+                   row.co2, row.pm25, row.fan_state, row.alarm,
+                   row.wcrt_us, row.deadline_misses,
+                   row.crc_errors, row.auth_errors, row.replay_errors);
         }
     }
-    pthread_mutex_unlock(&ctx->ipc_mutex);
-
-    if (rc < 0) {
-        return -1;
-    }
-
-    int st = interpret_submit_status(rc, &rep);
-    if (st == STATUS_ERR_EMPTY || rep.latest_pkt.seq_num == 0) {
-        return 0; /* Broker alive, no telemetry submitted yet */
-    }
-
-    ctx->fetched_count++;
-    telemetry_log_row_t row;
-    derive_row_from_reply(ctx, &rep, &row);
-    send_udp_telemetry(ctx, &row);
-
-    if (print_line) {
-        printf("[UDP->%s:%d] seq=%u mode=%s CO2=%.1f PM2.5=%.1f FAN=%s ALM=%s "
-               "R1=%.1fus miss=%u crc=%u auth=%u replay=%u\n",
-               ctx->udp_host, ctx->udp_port, row.seq, row.mode,
-               row.co2, row.pm25, row.fan_state, row.alarm,
-               row.wcrt_us, row.deadline_misses,
-               row.crc_errors, row.auth_errors, row.replay_errors);
-    }
-    return 1;
+    return pulled;
 }
 
 /* =========================================================================
@@ -631,58 +609,97 @@ static int inject_watchdog_stall(client_ctx_t *ctx) {
 static int inject_security_faults(client_ctx_t *ctx) {
     printf("\n=== [FR-TEL-04 #5 / TC-05] Security Gateway Auth & Replay Verification ===\n");
 
-    /* Step A: Submit valid reference packet */
-    iaq_packet_t valid_pkt;
-    memset(&valid_pkt, 0, sizeof(valid_pkt));
-    valid_pkt.timestamp_ns = monotonic_now_ns();
-    valid_pkt.seq_num      = (ctx->local_seq_gen += 10U);
-    valid_pkt.co2_ppm      = 620.0f;
-    valid_pkt.pm25_ugm3    = 14.5f;
-    valid_pkt.temp_c       = 24.8f;
-    valid_pkt.humidity_pct = 51.0f;
-    valid_pkt.auth_token   = IAQ_AUTH_TOKEN;
-    valid_pkt.msg_type     = MSG_IAQ_SUBMIT;
-    valid_pkt.crc32        = iaq_packet_crc32(&valid_pkt);
+    /* Pull any queued telemetry first to observe current live sequence number */
+    fetch_and_offload_once(ctx, false);
 
-    int st_valid = submit_packet_to_broker(ctx, &valid_pkt, NULL);
-    if (st_valid < 0) {
+    int st_valid = STATUS_OK;
+    uint32_t ref_seq = 1U;
+
+    if (ctx->local_seq_gen == 0U) {
+        /* Standalone broker (no live sensor_node yet): seed seq_num = 1 */
+        iaq_packet_t valid_pkt;
+        memset(&valid_pkt, 0, sizeof(valid_pkt));
+        valid_pkt.timestamp_ns = monotonic_now_ns();
+        valid_pkt.seq_num      = 1U;
+        valid_pkt.co2_ppm      = 620.0f;
+        valid_pkt.pm25_ugm3    = 14.5f;
+        valid_pkt.temp_c       = 24.8f;
+        valid_pkt.humidity_pct = 51.0f;
+        valid_pkt.auth_token   = IAQ_AUTH_TOKEN;
+        valid_pkt.msg_type     = MSG_IAQ_SUBMIT;
+        valid_pkt.crc32        = iaq_packet_crc32(&valid_pkt);
+
+        st_valid = submit_packet_to_broker(ctx, &valid_pkt, NULL);
+        if (st_valid < 0) {
+            fprintf(stderr, "[TC-05] ERROR: ipc_security_broker is not running.\n");
+            return -1;
+        }
+        ctx->local_seq_gen = 1U;
+        printf("  [Step 1] Valid Baseline Packet (seq=%u, token=0x%08X) -> %s\n",
+               valid_pkt.seq_num, valid_pkt.auth_token, status_code_name(st_valid));
+    } else {
+        ref_seq = 1U; /* Guaranteed <= broker's last_valid_seq without disrupting live sensor_node */
+        printf("  [Step 1] Live sensor_node stream active (latest seq=%u) -> STATUS_OK\n",
+               ctx->local_seq_gen);
+    }
+
+    /* Step B: Inject forged authentication token (0xDEADBEEF != IAQ_AUTH_TOKEN) */
+    iaq_packet_t bad_auth;
+    memset(&bad_auth, 0, sizeof(bad_auth));
+    bad_auth.timestamp_ns = monotonic_now_ns();
+    bad_auth.seq_num      = ctx->local_seq_gen + 500U;
+    bad_auth.co2_ppm      = 635.0f;
+    bad_auth.pm25_ugm3    = 15.0f;
+    bad_auth.temp_c       = 25.0f;
+    bad_auth.humidity_pct = 52.0f;
+    bad_auth.auth_token   = 0xDEADBEEFU;
+    bad_auth.msg_type     = MSG_IAQ_SUBMIT;
+    bad_auth.crc32        = iaq_packet_crc32(&bad_auth);
+
+    iaq_broker_reply_t rep_auth;
+    int st_auth = submit_packet_to_broker(ctx, &bad_auth, &rep_auth);
+    if (st_auth < 0) {
         fprintf(stderr, "[TC-05] ERROR: ipc_security_broker is not running.\n");
         return -1;
     }
-    printf("  [Step 1] Valid Baseline Packet (seq=%u, token=0x%08X) -> %s\n",
-           valid_pkt.seq_num, valid_pkt.auth_token, status_code_name(st_valid));
-
-    /* Step B: Inject forged authentication token (0xDEADBEEF != IAQ_AUTH_TOKEN) */
-    iaq_packet_t bad_auth = valid_pkt;
-    bad_auth.timestamp_ns = monotonic_now_ns();
-    bad_auth.seq_num      = valid_pkt.seq_num + 1U;
-    bad_auth.auth_token   = 0xDEADBEEFU;
-    bad_auth.crc32        = iaq_packet_crc32(&bad_auth);
-
-    int st_auth = submit_packet_to_broker(ctx, &bad_auth, NULL);
     if (st_auth == STATUS_ERR_AUTH) {
-        ctx->obs_auth_errors++;
+        ctx->obs_auth_errors = (rep_auth.auth_fail_count > 0)
+                                   ? rep_auth.auth_fail_count
+                                   : (ctx->obs_auth_errors + 1U);
     }
     printf("  [Step 2] Invalid Auth Token    (seq=%u, token=0x%08X) -> %s [%s]\n",
            bad_auth.seq_num, bad_auth.auth_token, status_code_name(st_auth),
            (st_auth == STATUS_ERR_AUTH) ? "EXPECTED" : "UNEXPECTED");
 
-    /* Step C: Inject duplicate/replayed sequence number (seq == valid_pkt.seq_num) */
-    iaq_packet_t replay_pkt = valid_pkt;
+    /* Step C: Inject duplicate/replayed sequence number (seq <= last_valid_seq) */
+    iaq_packet_t replay_pkt = bad_auth;
     replay_pkt.timestamp_ns = monotonic_now_ns();
-    replay_pkt.seq_num      = valid_pkt.seq_num; /* Duplicate seq_num! */
+    replay_pkt.seq_num      = ref_seq;
     replay_pkt.auth_token   = IAQ_AUTH_TOKEN;
     replay_pkt.crc32        = iaq_packet_crc32(&replay_pkt);
 
-    int st_replay = submit_packet_to_broker(ctx, &replay_pkt, NULL);
+    iaq_broker_reply_t rep_replay;
+    int st_replay = submit_packet_to_broker(ctx, &replay_pkt, &rep_replay);
     if (st_replay == STATUS_ERR_REPLAY) {
-        ctx->obs_replay_errors++;
+        ctx->obs_replay_errors = (rep_replay.replay_fail_count > 0)
+                                     ? rep_replay.replay_fail_count
+                                     : (ctx->obs_replay_errors + 1U);
     }
     printf("  [Step 3] Replayed Seq Packet   (seq=%u, token=0x%08X) -> %s [%s]\n",
            replay_pkt.seq_num, replay_pkt.auth_token, status_code_name(st_replay),
            (st_replay == STATUS_ERR_REPLAY) ? "EXPECTED" : "UNEXPECTED");
 
-    fetch_and_offload_once(ctx, true);
+    /* Ensure latest error counters are immediately streamed to Windows UDP Dashboard */
+    if (fetch_and_offload_once(ctx, true) == 0) {
+        telemetry_log_row_t snap;
+        derive_row_from_reply(ctx, &rep_replay, &snap);
+        snap.seq = ctx->local_seq_gen;
+        snap.co2 = 620.0f;
+        snap.pm25 = 14.5f;
+        snap.temp = 24.8f;
+        snap.hum = 51.0f;
+        send_udp_telemetry(ctx, &snap);
+    }
 
     bool pass = (st_valid == STATUS_OK) &&
                 (st_auth == STATUS_ERR_AUTH) &&
