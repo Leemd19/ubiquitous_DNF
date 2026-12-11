@@ -153,6 +153,28 @@ void watchdog_print_summary(const sensor_node_ctx_t *ctx);
 const char *hvac_mode_str(hvac_mode_t mode);
 const char *wd_thread_name(wd_thread_id_t id);
 
+/* =========================================================================
+ * Low-Priority Buffer Drain Module APIs (Member 4: Lee — local_drain.c)
+ * ========================================================================= */
+typedef struct {
+    uint32_t ticks;
+    uint32_t drained_packets;
+    uint32_t ipc_ok_count;
+    uint32_t ipc_crc_err_count;
+    uint32_t ipc_auth_err_count;
+    uint32_t ipc_replay_err_count;
+    uint32_t broker_offline_drops;
+} local_drain_stats_t;
+
+typedef int (*iaq_rb_pop_fn_t)(sensor_node_ctx_t *ctx, iaq_packet_t *out_pkt);
+
+void *local_drain_thr(void *arg);
+void  local_drain_set_pop_fn(iaq_rb_pop_fn_t fn);
+void  local_drain_arm_pi_trigger(bool enable, double hold_ms);
+void  local_drain_wake_shutdown(void);
+void  local_drain_get_stats(local_drain_stats_t *out_stats);
+void  local_drain_print_summary(void);
+
 #ifdef __cplusplus
 }
 #endif
