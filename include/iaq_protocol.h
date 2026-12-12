@@ -141,6 +141,43 @@ static inline uint32_t iaq_packet_crc32(const iaq_packet_t *pkt) {
     return iaq_crc32_compute(pkt, offsetof(iaq_packet_t, crc32));
 }
 
+/* =========================================================================
+ * Telemetry Offloader & Broker IPC Extension Contracts (Additive — Lee)
+ * ========================================================================= */
+#define IAQ_UDP_DEFAULT_HOST    "192.168.56.1"
+#define IAQ_UDP_DEFAULT_PORT    5555
+
+/* Additional internal client timer/quit pulse codes (do not collide with 1..4) */
+#define IAQ_PULSE_CLIENT_TIMER  5
+#define IAQ_PULSE_CLIENT_QUIT   6
+
+/* Broker reply envelope: latest_pkt sits at offset 0 so both 48-byte packet-only
+ * replies and full counter-enriched replies remain binary-compatible. */
+typedef struct {
+    iaq_packet_t latest_pkt;        /* Offset 0..47: latest validated IAQ packet */
+    uint32_t     status;            /* enum iaq_status_code */
+    uint32_t     valid_count;       /* Validated packets accepted by broker */
+    uint32_t     crc_fail_count;    /* Rejected due to CRC-32 mismatch (torn read) */
+    uint32_t     auth_fail_count;   /* Rejected due to bad auth_token */
+    uint32_t     replay_fail_count; /* Rejected due to duplicate/old seq_num */
+    uint32_t     hvac_mode;         /* hvac_mode_t snapshot */
+    uint32_t     alarm_state;       /* alarm_state_t snapshot */
+    uint32_t     run_mode;          /* 0 = QNX_RESOLUTION, 1 = BASELINE */
+    uint64_t     last_wcrt_ns;      /* Latest observed R_1 (ns), 0 if N/A */
+    uint32_t     deadline_misses;   /* Cumulative R_1 > 10 ms deadline misses */
+    uint32_t     reserved;          /* Explicit 8-byte alignment */
+} iaq_broker_reply_t;
+
+#ifdef __QNXNTO__
+#include <sys/siginfo.h>
+
+/* MSG_SUBSCRIBE_EVENT request: hdr sits at offset 0 (hdr.msg_type at offset 40) */
+typedef struct {
+    iaq_packet_t    hdr;
+    struct sigevent event;
+} iaq_subscribe_msg_t;
+#endif /* __QNXNTO__ */
+
 #ifdef __cplusplus
 }
 #endif

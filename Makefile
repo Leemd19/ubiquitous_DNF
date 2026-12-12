@@ -22,7 +22,11 @@ BROKER_BIN  := $(BIN_DIR)/ipc_security_broker
 CLIENT_SRCS := $(wildcard src/client/*.c)
 CLIENT_BIN  := $(BIN_DIR)/telemetry_client
 
+ifneq ($(wildcard src/sensor_node/main.c),)
 TARGETS := $(SENSOR_BIN)
+else
+TARGETS := $(SENSOR_OBJS)
+endif
 ifneq ($(strip $(BROKER_SRCS)),)
 TARGETS += $(BROKER_BIN)
 endif
@@ -53,7 +57,7 @@ $(BROKER_BIN): $(BROKER_SRCS) include/iaq_protocol.h
 client: dirs $(CLIENT_BIN)
 
 $(CLIENT_BIN): $(CLIENT_SRCS) include/iaq_protocol.h
-	$(CC) $(CFLAGS) $(LDFLAGS) $(CLIENT_SRCS) -o $@ $(LDLIBS)
+	$(CC) $(CFLAGS) $(LDFLAGS) $(CLIENT_SRCS) -o $@ $(LDLIBS) -lsocket
 
 clean:
 	rm -rf $(BUILD_DIR) $(BIN_DIR)
