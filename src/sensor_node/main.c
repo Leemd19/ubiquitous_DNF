@@ -36,7 +36,8 @@ typedef enum {
     TEST_MODE_RACE     = 2,
     TEST_MODE_WATCHDOG = 3,
     TEST_MODE_AUTONOMY = 4,
-    TEST_MODE_PROBE_PI = 5
+    TEST_MODE_PROBE_PI = 5,
+    TEST_MODE_LIVE     = 6
 } test_mode_t;
 
 typedef struct {
@@ -44,6 +45,7 @@ typedef struct {
     test_mode_t test_mode;
     uint32_t    cycles;
     uint32_t    count;
+    uint32_t    duration_sec;
     int         run_sensors;
     const char *csv_path;
     bool        force_sem;
@@ -51,6 +53,7 @@ typedef struct {
 
 static volatile sig_atomic_t g_shutdown_req = 0;
 static sensor_node_ctx_t    *g_ctx          = NULL;
+static iaq_ring_buffer_t    *g_live_rb      = NULL;
 
 static void handle_shutdown_signal(int signo)
 {
@@ -59,6 +62,7 @@ static void handle_shutdown_signal(int signo)
     if (g_ctx != NULL) {
         g_ctx->running = 0;
     }
+    local_drain_wake_shutdown();
 }
 
 static int install_signal_handlers(void)
@@ -100,25 +104,27 @@ static int parse_u32_positive(const char *str, uint32_t *out)
 static void print_usage(const char *prog)
 {
     printf("Usage: %s [options]\n"
-           "  --mode=baseline|resolution                          Sync mode (default: resolution)\n"
-           "  --test=none|pi|race|watchdog|autonomy|probe-pi      Test scenario (default: none)\n"
-           "  --cycles=<N>                                        Cycle count (default: 50 res / 10 base PI)\n"
-           "  --count=<N>                                         Packet count for race preview (default: 200)\n"
-           "  --csv=<filepath>                                    Export PI timing CSV\n"
-           "  --force-sem                                         Use binary sem_t fallback in baseline mode\n"
-           "  --run-sensors                                       Run Phase 3 live sensor threads\n",
+           "  --mode=baseline|resolution                               Sync mode (default: resolution)\n"
+           "  --test=none|live|pi|race|watchdog|autonomy|probe-pi      Test scenario (default: none)\n"
+           "  --cycles=<N>                                             Cycle count (default: 50 res / 10 base PI)\n"
+           "  --count=<N>                                              Packet count for race preview (default: 200)\n"
+           "  --duration=<sec>                                         Auto-stop --test=live after N seconds\n"
+           "  --csv=<filepath>                                         Export PI timing CSV\n"
+           "  --force-sem                                              Use binary sem_t fallback in baseline mode\n"
+           "  --run-sensors                                            Run Phase 3 live sensor threads\n",
            prog);
 }
 
 static int parse_cli(int argc, char *argv[], cli_config_t *cfg)
 {
-    cfg->is_baseline = 0;
-    cfg->test_mode   = TEST_MODE_NONE;
-    cfg->cycles      = 0U;
-    cfg->count       = 200U;
-    cfg->run_sensors = 1;
-    cfg->csv_path    = NULL;
-    cfg->force_sem   = false;
+    cfg->is_baseline  = 0;
+    cfg->test_mode    = TEST_MODE_NONE;
+    cfg->cycles       = 0U;
+    cfg->count        = 200U;
+    cfg->duration_sec = 0U;
+    cfg->run_sensors  = 1;
+    cfg->csv_path     = NULL;
+    cfg->force_sem    = false;
 
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
@@ -156,8 +162,15 @@ static int parse_cli(int argc, char *argv[], cli_config_t *cfg)
                 cfg->test_mode = TEST_MODE_AUTONOMY;
             } else if (strcmp(val, "probe-pi") == 0) {
                 cfg->test_mode = TEST_MODE_PROBE_PI;
+            } else if (strcmp(val, "live") == 0) {
+                cfg->test_mode = TEST_MODE_LIVE;
             } else {
                 fprintf(stderr, "Error: invalid --test value '%s'\n", val);
+                return -1;
+            }
+        } else if (strncmp(arg, "--duration=", 11) == 0) {
+            if (parse_u32_positive(arg + 11, &cfg->duration_sec) != 0) {
+                fprintf(stderr, "Error: invalid --duration value '%s'\n", arg + 11);
                 return -1;
             }
         } else if (strncmp(arg, "--cycles=", 9) == 0) {
@@ -192,6 +205,8 @@ static const char *test_mode_str(test_mode_t mode)
         return "autonomy";
     case TEST_MODE_PROBE_PI:
         return "probe-pi";
+    case TEST_MODE_LIVE:
+        return "live";
     case TEST_MODE_NONE:
     default:
         return "none";
@@ -1057,6 +1072,107 @@ static int run_autonomy_comfort_test(void)
     return 0;
 }
 
+/* =========================================================================
+ * Full 3-Member Integrated Process 1 Daemon (--test=live: Gan + Tan + Lee)
+ * ========================================================================= */
+static int live_rb_pop_adapter(sensor_node_ctx_t *ctx, iaq_packet_t *out_pkt)
+{
+    (void)ctx;
+    if (g_live_rb == NULL || out_pkt == NULL) {
+        return -1;
+    }
+    return (rb_pop_verbatim(g_live_rb, out_pkt, 0) != 0) ? 0 : -1;
+}
+
+static int run_live_integrated_node(const cli_config_t *cfg)
+{
+    run_mode_t mode    = cfg->is_baseline ? RUN_MODE_BASELINE : RUN_MODE_RESOLUTION;
+    sync_proto_t proto = (mode == RUN_MODE_BASELINE) ? SYNC_PROTO_NONE_MUTEX : SYNC_PROTO_PI_MUTEX;
+
+    sensor_node_ctx_t ctx;
+    int rc = sensor_node_ctx_init(&ctx, mode, proto);
+    if (rc != 0) {
+        fprintf(stderr, "[sensor_node] ERROR: sensor_node_ctx_init failed (rc=%d: %s)\n",
+                rc, strerror(rc));
+        return 1;
+    }
+    g_ctx = &ctx;
+
+    iaq_ring_buffer_t rb;
+    rb_init(&rb, &ctx.state_lock);
+    g_live_rb = &rb;
+    local_drain_set_pop_fn(live_rb_pop_adapter);
+
+    sensor_subsystem_t sub;
+    sensors_init(&sub, &ctx, &rb, MOCK_PROFILE_CO2_SPIKE, 0U, 3.0f);
+
+    atomic_store(&ctx.wd_monitor_mask[WD_THR_CO2], true);
+    atomic_store(&ctx.wd_monitor_mask[WD_THR_PM25], true);
+    atomic_store(&ctx.wd_monitor_mask[WD_THR_TEMP_HUM], true);
+    atomic_store(&ctx.wd_monitor_mask[WD_THR_ACTUATOR], true);
+
+    printf("[SENSOR_NODE] Starting integrated Process 1 (mode=%s, race=OFF, Core 0, SCHED_FIFO)\n",
+           (mode == RUN_MODE_BASELINE) ? "BASELINE" : "QNX_RESOLUTION");
+    fflush(stdout);
+
+    pthread_t thr_act, thr_wd, thr_drain;
+    pthread_t sensor_tids[3];
+
+    if (spawn_rt_thread(&thr_act, IAQ_PRIO_ACTUATOR, actuator_ctrl_thr, &ctx) != 0 ||
+        spawn_rt_thread(&thr_wd, IAQ_PRIO_WATCHDOG, watchdog_thr, &ctx) != 0) {
+        ctx.running = 0;
+        sensor_node_ctx_destroy(&ctx);
+        return 1;
+    }
+    if (sensors_start(&sub, sensor_tids) != 0 ||
+        spawn_rt_thread(&thr_drain, IAQ_PRIO_LOCAL_DRAIN, local_drain_thr, &ctx) != 0) {
+        ctx.running = 0;
+        local_drain_wake_shutdown();
+        pthread_cond_signal(&ctx.wake_cond);
+        pthread_join(thr_act, NULL);
+        pthread_join(thr_wd, NULL);
+        sensor_node_ctx_destroy(&ctx);
+        return 1;
+    }
+
+    uint64_t start_ns = iaq_monotonic_ns();
+    struct timespec poll_ts = {0, 100000000L};
+    while (ctx.running && !g_shutdown_req) {
+        nanosleep(&poll_ts, NULL);
+        if (cfg->duration_sec > 0U) {
+            uint64_t elapsed_s = (iaq_monotonic_ns() - start_ns) / 1000000000ULL;
+            if (elapsed_s >= (uint64_t)cfg->duration_sec) {
+                break;
+            }
+        }
+    }
+
+    ctx.running = 0;
+    local_drain_wake_shutdown();
+    sensors_join(sensor_tids);
+    pthread_join(thr_drain, NULL);
+
+    pthread_mutex_lock(&ctx.wake_mutex);
+    pthread_cond_signal(&ctx.wake_cond);
+    pthread_mutex_unlock(&ctx.wake_mutex);
+    pthread_join(thr_act, NULL);
+    pthread_join(thr_wd, NULL);
+
+    actuator_print_summary(&ctx, "LIVE INTEGRATED RUN");
+    watchdog_print_summary(&ctx);
+    local_drain_print_summary();
+
+    if (cfg->csv_path && cfg->csv_path[0] != '\0') {
+        actuator_write_csv(&ctx, cfg->csv_path);
+    }
+
+    local_drain_set_pop_fn(NULL);
+    g_live_rb = NULL;
+    g_ctx     = NULL;
+    sensor_node_ctx_destroy(&ctx);
+    return 0;
+}
+
 int main(int argc, char *argv[])
 {
     cli_config_t cfg;
@@ -1078,6 +1194,9 @@ int main(int argc, char *argv[])
 
     iaq_pin_to_core0();
 
+    if (cfg.test_mode == TEST_MODE_LIVE) {
+        return run_live_integrated_node(&cfg);
+    }
     if (cfg.test_mode == TEST_MODE_PROBE_PI) {
         return run_pi_probe();
     }

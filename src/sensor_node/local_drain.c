@@ -87,14 +87,8 @@ static int interpret_broker_status(int msg_rc, const iaq_broker_reply_t *rep) {
     if (msg_rc > 0 && msg_rc <= STATUS_ERR_PARAM) {
         return msg_rc;
     }
-    if (rep->status != 0 && rep->status <= STATUS_ERR_PARAM) {
+    if (rep->status <= STATUS_ERR_PARAM) {
         return (int)rep->status;
-    }
-    uint32_t word0 = 0;
-    memcpy(&word0, rep, sizeof(word0));
-    if (rep->latest_pkt.seq_num == 0 && rep->latest_pkt.auth_token == 0 &&
-        word0 <= STATUS_ERR_PARAM) {
-        return (int)word0;
     }
     return STATUS_OK;
 }
